@@ -1,0 +1,8 @@
+/target
+/.DS_Store
+/artifacts
+/references/*
+!/references/.gitkeep
+/models/*.onnx
+/models/*.mlmodel*
+/models/*.cache
