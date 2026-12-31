@@ -85,6 +85,28 @@ cargo build --release
 ./target/release/insta360-preview --list-devices
 ```
 
+### 连接 Insta360 X5 全景相机
+
+1. 将 X5 开机，用支持数据传输的 USB-C 线连接到 Mac。相机屏幕弹出 USB 模式菜单后选择 **“USB 摄像头”**。这个模式会把相机注册成普通的 AVFoundation 视频设备，Rust 程序不需要 Insta360 SDK。
+2. 确认设备可见：
+
+   ```bash
+   ./target/release/insta360-preview --list-devices
+   ```
+
+   列表中应出现 `Insta360 X5`。启动时按名称匹配比按索引更稳定，因为 AVFoundation 的枚举顺序可能变化。
+3. 先用仅预览模式验证全景画面：
+
+   ```bash
+   ./target/release/insta360-preview \
+     --device "Insta360 X5" --width 2880 --height 1440 --fps 30 \
+     --no-detect --no-recognition
+   ```
+
+4. 确认画面后，去掉 `--no-detect --no-recognition` 即可启用完整的 YOLO、人脸识别和音乐控制。
+
+X5 在 USB 摄像头模式下以 `2880×1440 @ 30 fps` 输出由相机完成拼接和防抖的 2:1 等距柱状全景画面。Rust 版直接显示收到的画面，不进行等距柱状投影，也不控制相机视场角、变焦或曝光。AVFoundation 将 X5 的 30 fps 帧间隔精确表示为 `1000000/30000030` 秒，程序会保留这一原生时基；状态栏显示的是实际收到的尺寸和实测帧率。
+
 查看本程序自己的相机协商与首帧日志（不开启 ONNX Runtime 的大量初始化日志）：
 
 ```bash
@@ -96,6 +118,7 @@ RUST_LOG=insta360_preview=info ./target/release/insta360-preview
 - 采集使用原生 AVFoundation。`--width`、`--height` 和 `--fps` 默认是 `1280×720 @ 30`。
 - macOS 不支持 iOS 的 `AVCaptureSessionPresetInputPriority` 语义，因此程序把像素格式、宽、高显式写入 `AVCaptureVideoDataOutput.videoSettings`，让会话按请求选择原生格式，而不是回落到默认的 `1920×1080`。
 - 优先选择摄像头原生 `420v`（`kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange`），其次 `420f` 或 `BGRA`。CVPixelBuffer 的 IOSurface 直接映射成 Metal 纹理，NV12→RGB、等比适配和叠框均由 GPU 完成。
+- 帧率在所选格式公布的范围两端直接使用 AVFoundation 的原生 `CMTime`，范围内部才按纳秒精度换算帧间隔。这样既保留 X5 等设备的精确时基，也避免把近似帧时长写回设备时触发异常。
 - 如果请求的尺寸不是摄像头原生尺寸，AVFoundation 可能等比缩放；如果请求帧率超出当前格式范围，程序会钳制到最近的支持值。界面底部始终显示实际收到的帧尺寸和实测帧率。
 - METAL 叠框的 Rust 顶点结构与 MSL 结构保持相同内存布局（`OverlayVertex` 为 32 字节，`color` 位于偏移 16），避免多条顶点被按错误步长读取。
 
@@ -172,11 +195,12 @@ RUST_LOG=insta360_preview=info ./target/release/insta360-preview
 cargo test --lib
 ```
 
-其中 16 项常规测试覆盖：
+其中 18 项常规测试覆盖：
 
 - YOLO26 端到端 `[1,300,6]` 行格式、经典通道优先输出与 NMS。
 - SCRFD 阈值/letterbox 映射、5 点仿射对齐、特征归一化与余弦相似度。
 - Metal 顶点结构布局（Rust 与 MSL 的 32 字节步长/字段偏移）和矩形框顶点范围。
+- 摄像头帧率选择：保留设备公布的端点时基、范围外钳制，以及范围内帧间隔换算。
 - 音乐授权状态机：未匹配不播放、非 `person` 不计有人、无人暂停、宽限期内任何人续播原曲、超时后必须重新识别人脸、排除暂停曲目并换歌、AppleScript 字符串转义。
 
 真实模型人脸烟测默认被忽略，需要本机 `buffalo_l` 和参考照片：

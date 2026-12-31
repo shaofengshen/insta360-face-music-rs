@@ -157,27 +157,34 @@ fn output_video_settings(
 }
 
 /// Clamp the requested rate to a range advertised by the format AVFoundation
-/// actually selected, then apply it to the running device. This avoids an
-/// NSInvalidArgumentException when a camera only offers e.g. 15-30 fps.
+/// actually selected, then apply it to the running device. At either end of a
+/// range, use AVFoundation's own CMTime: cameras such as the Insta360 X5 expose
+/// 30 fps as 1_000_000 / 30_000_030, and rebuilding that as 1000 / 30000 makes
+/// `setActiveVideoMinFrameDuration:` throw because the value is out of range.
 fn configure_frame_rate(device: &AVCaptureDevice, requested_fps: f64) -> Result<f64> {
     let active = unsafe { device.activeFormat() };
     let ranges = unsafe { active.videoSupportedFrameRateRanges() };
-    let mut best: Option<f64> = None;
+    let mut best: Option<(CMTime, f64)> = None;
     for index in 0..ranges.count() {
         let range = ranges.objectAtIndex(index);
-        let min = unsafe { range.minFrameRate() };
-        let max = unsafe { range.maxFrameRate() };
-        let candidate = requested_fps.clamp(min, max);
-        if best.is_none_or(|old| (candidate - requested_fps).abs() < (old - requested_fps).abs()) {
-            best = Some(candidate);
+        let min_fps = unsafe { range.minFrameRate() };
+        let max_fps = unsafe { range.maxFrameRate() };
+        let Some((duration, candidate)) = frame_duration_in_range(
+            requested_fps,
+            min_fps,
+            max_fps,
+            unsafe { range.minFrameDuration() },
+            unsafe { range.maxFrameDuration() },
+        ) else {
+            continue;
+        };
+        if best
+            .is_none_or(|(_, old)| (candidate - requested_fps).abs() < (old - requested_fps).abs())
+        {
+            best = Some((duration, candidate));
         }
     }
-    let fps = best.unwrap_or(requested_fps);
-    const RATE_SCALE: i64 = 1000;
-    let timescale = (fps * RATE_SCALE as f64)
-        .round()
-        .clamp(1.0, i32::MAX as f64) as i32;
-    let duration = unsafe { CMTime::new(RATE_SCALE, timescale) };
+    let (duration, fps) = best.ok_or_else(|| anyhow!("摄像头没有公布有效的帧率范围"))?;
     unsafe { device.lockForConfiguration() }
         .map_err(|error| anyhow!("无法锁定摄像头配置：{}", error.localizedDescription()))?;
     unsafe {
@@ -185,7 +192,32 @@ fn configure_frame_rate(device: &AVCaptureDevice, requested_fps: f64) -> Result<
         device.setActiveVideoMaxFrameDuration(duration);
         device.unlockForConfiguration();
     }
-    Ok(timescale as f64 / RATE_SCALE as f64)
+    Ok(fps)
+}
+
+fn frame_duration_in_range(
+    requested_fps: f64,
+    min_fps: f64,
+    max_fps: f64,
+    min_duration: CMTime,
+    max_duration: CMTime,
+) -> Option<(CMTime, f64)> {
+    let duration = if requested_fps >= max_fps {
+        // Minimum frame duration is the fastest (maxFrameRate) endpoint.
+        min_duration
+    } else if requested_fps <= min_fps {
+        // Maximum frame duration is the slowest (minFrameRate) endpoint.
+        max_duration
+    } else {
+        // Nanosecond resolution keeps an interior rate close to the request
+        // while remaining inside the advertised range.
+        unsafe { CMTime::with_seconds(1.0 / requested_fps, 1_000_000_000) }
+    };
+    let seconds = unsafe { duration.seconds() };
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return None;
+    }
+    Some((duration, 1.0 / seconds))
 }
 
 struct FpsMeter {
@@ -471,4 +503,49 @@ fn _main_thread_type(_: MainThreadMarker) {}
 #[allow(dead_code)]
 fn _capture_output_context<T>(result: Result<T>) -> Result<T> {
     result.context("AVFoundation capture context")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_rates_keep_the_camera_advertised_frame_duration() {
+        // The Insta360 X5 reports its 30 fps format with this exact rational
+        // duration. Rebuilding it as 1000 / 30000 makes AVFoundation throw.
+        let x5_duration = unsafe { CMTime::new(1_000_000, 30_000_030) };
+        let (duration, fps) =
+            frame_duration_in_range(30.0, 30.000_03, 30.000_03, x5_duration, x5_duration).unwrap();
+        assert_eq!(duration, x5_duration);
+        assert!((fps - 30.000_03).abs() < 1e-6);
+
+        let fastest = unsafe { CMTime::new(1000, 30_000) };
+        let slowest = unsafe { CMTime::new(1000, 15_000) };
+        assert_eq!(
+            frame_duration_in_range(30.0, 15.0, 30.0, fastest, slowest),
+            Some((fastest, 30.0))
+        );
+        assert_eq!(
+            frame_duration_in_range(60.0, 15.0, 30.0, fastest, slowest),
+            Some((fastest, 30.0))
+        );
+        assert_eq!(
+            frame_duration_in_range(10.0, 15.0, 30.0, fastest, slowest),
+            Some((slowest, 15.0))
+        );
+    }
+
+    #[test]
+    fn interior_rate_uses_nanosecond_resolution() {
+        let (duration, fps) = frame_duration_in_range(
+            24.0,
+            15.0,
+            30.0,
+            unsafe { CMTime::new(1000, 30_000) },
+            unsafe { CMTime::new(1000, 15_000) },
+        )
+        .unwrap();
+        assert_eq!(duration.timescale, 1_000_000_000);
+        assert!((fps - 24.0).abs() < 1e-5);
+    }
 }
