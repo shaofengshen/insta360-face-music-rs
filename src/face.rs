@@ -386,8 +386,10 @@ fn raw_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     if union > 0.0 { inter / union } else { 0.0 }
 }
 
-/// Estimate the similarity transform mapping source landmarks to ArcFace's
-/// canonical five points. Matrix layout matches `cv2.warpAffine`.
+/// Estimate the inverse similarity transform mapping ArcFace's canonical
+/// output pixels back to the source image. This is the direction required by
+/// the inverse warp in `warp_chw`; matrix layout matches `cv2.warpAffine`
+/// (the forward matrix must therefore be inverted here).
 pub fn estimate_norm(landmarks: &[[f32; 2]; 5], image_size: usize) -> Result<[f32; 6]> {
     if image_size == 0 {
         bail!("人脸对齐输出尺寸必须大于 0");
@@ -414,13 +416,24 @@ pub fn estimate_norm(landmarks: &[[f32; 2]; 5], image_size: usize) -> Result<[f3
         }
     }
     let solution = solve_4x4(normal, rhs).ok_or_else(|| anyhow!("无法从人脸关键点估计对齐矩阵"))?;
+    // `solution` maps source landmarks to canonical coordinates:
+    //   forward = [a, -b, tx; b, a, ty].
+    // The warper samples the source at canonical-output positions, so return
+    // its inverse. If det = a*a + b*b, then
+    //   inverse = [a/det, b/det, (-a*tx - b*ty)/det;
+    //              -b/det, a/det, (b*tx - a*ty)/det].
+    let (a, b, tx, ty) = (solution[0], solution[1], solution[2], solution[3]);
+    let det = a * a + b * b;
+    if !det.is_finite() || det <= 1e-12 {
+        bail!("无法从人脸关键点估计可逆的对齐矩阵");
+    }
     Ok([
-        solution[0],
-        -solution[1],
-        solution[2],
-        solution[1],
-        solution[0],
-        solution[3],
+        a / det,
+        b / det,
+        (-a * tx - b * ty) / det,
+        -b / det,
+        a / det,
+        (b * tx - a * ty) / det,
     ])
 }
 
@@ -694,6 +707,23 @@ mod tests {
         let expected = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
         for (actual, wanted) in matrix.iter().zip(expected) {
             assert!((actual - wanted).abs() < 1e-4, "{matrix:?}");
+        }
+    }
+
+    #[test]
+    fn alignment_inverse_maps_canonical_points_to_source_landmarks() {
+        let source = ARCFACE_DESTINATION
+            .map(|[x, y]| [140.0 + 0.8 * x + 0.12 * y, 75.0 - 0.12 * x + 0.8 * y]);
+        let matrix = estimate_norm(&source, 112).unwrap();
+        for (canonical, expected) in ARCFACE_DESTINATION.into_iter().zip(source) {
+            let actual = [
+                matrix[0] * canonical[0] + matrix[1] * canonical[1] + matrix[2],
+                matrix[3] * canonical[0] + matrix[4] * canonical[1] + matrix[5],
+            ];
+            assert!(
+                (actual[0] - expected[0]).abs() < 0.02 && (actual[1] - expected[1]).abs() < 0.02,
+                "canonical point {canonical:?} mapped to {actual:?}, expected {expected:?}; matrix={matrix:?}"
+            );
         }
     }
 
