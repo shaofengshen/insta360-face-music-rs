@@ -107,8 +107,64 @@ pub struct YoloConfig {
     pub model_path: PathBuf,
     pub input_size: usize,
     pub confidence: f32,
+    pub steady_analysis_fps: f64,
+    pub transition_analysis_fps: f64,
     pub use_coreml: bool,
     pub cpu_only: bool,
+}
+
+// Covers the default two-second absence grace after a stable presence result
+// flips, while still keeping the fast cadence bounded and self-expiring.
+const PRESENCE_TRANSITION_WINDOW: Duration = Duration::from_secs(2);
+
+fn analysis_interval(fps: f64) -> Duration {
+    let fps = if fps.is_finite() {
+        fps.clamp(0.1, 30.0)
+    } else {
+        2.0
+    };
+    Duration::from_secs_f64(1.0 / fps)
+}
+
+/// Schedules presence inference by elapsed time instead of consuming every
+/// camera frame. A stable presence result uses the steady cadence; a flip (or
+/// the first positive result while waiting for authorization) starts a short
+/// faster window so the music state machine can confirm the transition.
+struct DetectionCadence {
+    steady_interval: Duration,
+    transition_interval: Duration,
+    transition_until: Option<Instant>,
+    last_presence: Option<bool>,
+}
+
+impl DetectionCadence {
+    fn new(steady_interval: Duration, transition_interval: Duration) -> Self {
+        Self {
+            steady_interval,
+            transition_interval,
+            transition_until: None,
+            last_presence: None,
+        }
+    }
+
+    fn record(&mut self, person_present: bool, now: Instant) {
+        let changed = match self.last_presence {
+            Some(previous) => previous != person_present,
+            None => person_present,
+        };
+        self.last_presence = Some(person_present);
+        if changed {
+            self.transition_until = Some(now + PRESENCE_TRANSITION_WINDOW);
+        }
+    }
+
+    fn interval_at(&self, now: Instant) -> Duration {
+        if self.transition_until.is_some_and(|until| now < until) {
+            self.transition_interval
+        } else {
+            self.steady_interval
+        }
+    }
 }
 
 /// Resolve a `.pt` CLI argument to a sibling ONNX export. Keeping the original
@@ -389,6 +445,7 @@ fn nms(mut candidates: Vec<Detection>, iou_threshold: f32, max_det: usize) -> Ve
 pub struct DetectionService {
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    worker_wake: Arc<Notify>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -419,14 +476,17 @@ impl DetectionService {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let notify = capture.notify.clone();
+        let worker_wake = Notify::new();
+        let wake_thread = worker_wake.clone();
         let stop_thread = stop.clone();
         let handle = thread::Builder::new()
             .name("yolo-detector".into())
-            .spawn(move || run_detector(capture, runtime, config, stop_thread))
+            .spawn(move || run_detector(capture, runtime, config, stop_thread, wake_thread))
             .ok();
         Self {
             stop,
             notify,
+            worker_wake,
             handle,
         }
     }
@@ -434,6 +494,7 @@ impl DetectionService {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.notify.notify();
+        self.worker_wake.notify();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -451,6 +512,7 @@ fn run_detector(
     runtime: Arc<DetectionRuntime>,
     config: YoloConfig,
     stop: Arc<AtomicBool>,
+    worker_wake: Arc<Notify>,
 ) {
     let display_device = if config.use_coreml && !config.cpu_only {
         "CoreML"
@@ -482,8 +544,23 @@ fn run_detector(
     };
     let mut last_sequence = 0u64;
     let mut latencies = Vec::with_capacity(12);
+    let mut completion_intervals = Vec::with_capacity(12);
+    let mut last_completed_at: Option<Instant> = None;
     let mut warmup = true;
+    let mut cadence = DetectionCadence::new(
+        analysis_interval(config.steady_analysis_fps),
+        analysis_interval(config.transition_analysis_fps),
+    );
+    let mut next_analysis = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now < next_analysis {
+            let observed = worker_wake.current();
+            if !stop.load(Ordering::Acquire) {
+                worker_wake.wait_after(observed, next_analysis.saturating_duration_since(now));
+            }
+            continue;
+        }
         let observed_generation = capture.notify.current();
         let Some(frame) = capture.frame.get() else {
             capture
@@ -514,16 +591,35 @@ fn run_detector(
                 } else {
                     latencies.iter().sum::<f64>() / latencies.len() as f64
                 };
-                let fps = if latencies.is_empty() {
+                let person_present = detections.iter().any(|detection| {
+                    detection.class_id == 0 || detection.label.trim().eq_ignore_ascii_case("person")
+                });
+                let completed_at = Instant::now();
+                if let Some(previous) = last_completed_at {
+                    if completion_intervals.len() == 12 {
+                        completion_intervals.remove(0);
+                    }
+                    completion_intervals.push(
+                        completed_at
+                            .saturating_duration_since(previous)
+                            .as_secs_f64()
+                            * 1000.0,
+                    );
+                }
+                last_completed_at = Some(completed_at);
+                let fps = if completion_intervals.is_empty() {
                     0.0
                 } else {
-                    1000.0 / mean_ms
+                    1000.0 * completion_intervals.len() as f64
+                        / completion_intervals.iter().sum::<f64>()
                 };
+                cadence.record(person_present, completed_at);
+                next_analysis = completed_at + cadence.interval_at(completed_at);
                 runtime.slot.batch.publish(DetectionBatch {
                     frame_sequence: frame.sequence,
                     detections,
                     inference_ms: elapsed_ms,
-                    completed_at: Instant::now(),
+                    completed_at,
                 });
                 runtime.slot.set_status(DetectionStatus {
                     state: ServiceState::Running,
@@ -551,6 +647,7 @@ fn run_detector(
                     ..Default::default()
                 });
                 thread::sleep(Duration::from_millis(50));
+                next_analysis = Instant::now();
             }
         }
     }
@@ -620,5 +717,54 @@ mod tests {
     #[test]
     fn iou_is_zero_for_disjoint_boxes() {
         assert_eq!(box_iou([0.0, 0.0, 1.0, 1.0], [2.0, 2.0, 3.0, 3.0]), 0.0);
+    }
+
+    #[test]
+    fn detection_cadence_uses_steady_rate_and_temporary_transition_rate() {
+        let base = Instant::now();
+        let steady = Duration::from_millis(500);
+        let transition = Duration::from_millis(200);
+        let mut cadence = DetectionCadence::new(steady, transition);
+
+        assert_eq!(cadence.interval_at(base), steady);
+        cadence.record(false, base);
+        assert_eq!(cadence.interval_at(base), steady);
+
+        let changed = base + Duration::from_secs(1);
+        cadence.record(true, changed);
+        assert_eq!(cadence.interval_at(changed), transition);
+        assert_eq!(
+            cadence.interval_at(changed + PRESENCE_TRANSITION_WINDOW),
+            steady
+        );
+
+        cadence.record(true, changed + Duration::from_millis(100));
+        assert_eq!(
+            cadence.interval_at(changed + PRESENCE_TRANSITION_WINDOW - Duration::from_millis(1)),
+            transition
+        );
+        assert_eq!(
+            cadence.interval_at(changed + PRESENCE_TRANSITION_WINDOW),
+            steady
+        );
+
+        let flipped = changed + PRESENCE_TRANSITION_WINDOW - Duration::from_millis(100);
+        cadence.record(false, flipped);
+        assert_eq!(
+            cadence.interval_at(flipped + PRESENCE_TRANSITION_WINDOW - Duration::from_millis(1)),
+            transition
+        );
+        assert_eq!(
+            cadence.interval_at(flipped + PRESENCE_TRANSITION_WINDOW),
+            steady
+        );
+    }
+
+    #[test]
+    fn detection_fps_defaults_to_bounded_steady_and_transition_intervals() {
+        assert_eq!(analysis_interval(2.0), Duration::from_millis(500));
+        assert_eq!(analysis_interval(5.0), Duration::from_millis(200));
+        assert_eq!(analysis_interval(0.0), Duration::from_secs(10));
+        assert!(analysis_interval(f64::NAN) >= Duration::from_millis(500));
     }
 }

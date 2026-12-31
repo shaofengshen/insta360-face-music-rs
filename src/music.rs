@@ -399,6 +399,7 @@ impl MusicBackend for AppleMusicClient {
 pub trait RecognitionSource: Send + Sync {
     fn latest_batch(&self) -> Option<RecognitionBatch>;
     fn is_running(&self) -> bool;
+    fn set_enabled(&self, _enabled: bool) {}
 }
 
 impl RecognitionSource for RecognitionSlot {
@@ -407,6 +408,9 @@ impl RecognitionSource for RecognitionSlot {
     }
     fn is_running(&self) -> bool {
         self.status().state == ServiceState::Running
+    }
+    fn set_enabled(&self, enabled: bool) {
+        RecognitionSlot::set_enabled(self, enabled);
     }
 }
 
@@ -593,6 +597,7 @@ fn run_music(
     slot.set_status(current_status.clone());
 
     while !stop.load(Ordering::Acquire) {
+        recognizer.set_enabled(phase == Phase::Waiting);
         let now = Instant::now();
         let (raw_person_present, presence_key) = presence_evidence(&detector, &config, now);
         if raw_person_present {
@@ -625,11 +630,13 @@ fn run_music(
         }
 
         if phase == Phase::Waiting {
-            let recognition_is_fresh = recognition_batch.as_ref().is_some_and(|batch| {
-                now.saturating_duration_since(batch.completed_at) <= config.presence_stale_after
-            });
+            let recognition_is_fresh = recognizer.is_running()
+                && recognition_batch.as_ref().is_some_and(|batch| {
+                    now.saturating_duration_since(batch.completed_at) <= config.presence_stale_after
+                });
             if matched_hits >= config.confirm_hits && person_present && recognition_is_fresh {
                 phase = Phase::Starting;
+                recognizer.set_enabled(false);
                 owned_track = None;
                 paused_by_service = false;
                 absence_started_at = None;
@@ -716,6 +723,7 @@ fn run_music(
                     excluded_track_id.clear();
                 }
                 phase = Phase::Waiting;
+                recognizer.set_enabled(true);
                 owned_track = None;
                 paused_by_service = false;
                 absence_started_at = None;
@@ -1081,11 +1089,13 @@ mod tests {
 
     struct MutableRecognizer {
         batch: RwLock<Option<RecognitionBatch>>,
+        enabled_history: Mutex<Vec<bool>>,
     }
     impl MutableRecognizer {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 batch: RwLock::new(None),
+                enabled_history: Mutex::new(Vec::new()),
             })
         }
         fn set(&self, present: bool) {
@@ -1111,6 +1121,12 @@ mod tests {
         }
         fn is_running(&self) -> bool {
             true
+        }
+        fn set_enabled(&self, enabled: bool) {
+            let mut history = self.enabled_history.lock().unwrap();
+            if history.last().copied() != Some(enabled) {
+                history.push(enabled);
+            }
         }
     }
 
@@ -1304,6 +1320,10 @@ mod tests {
             || backend.state.lock().unwrap().played.len() == 1,
             Duration::from_secs(2)
         ));
+        assert_eq!(
+            *recognizer.enabled_history.lock().unwrap(),
+            vec![true, false]
+        );
         (recognizer, detector, backend, service, slot)
     }
 
@@ -1492,6 +1512,10 @@ mod tests {
         assert_eq!(
             backend.state.lock().unwrap().excluded.last().unwrap(),
             "track-1"
+        );
+        assert_eq!(
+            *recognizer.enabled_history.lock().unwrap(),
+            vec![true, false, true, false]
         );
         service.stop();
     }

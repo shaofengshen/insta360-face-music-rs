@@ -54,6 +54,14 @@ pub struct Cli {
     #[arg(long, default_value_t = 0.25, value_parser = parse_probability)]
     pub conf: f32,
 
+    /// Maximum YOLO analyses per second while presence is stable.
+    #[arg(long, default_value_t = 2.0, value_parser = parse_positive_f64)]
+    pub detection_fps: f64,
+
+    /// Maximum YOLO analyses per second during a short presence transition.
+    #[arg(long, default_value_t = 5.0, value_parser = parse_positive_f64)]
+    pub detection_transition_fps: f64,
+
     #[arg(long, value_enum, default_value_t = Accelerator::Auto)]
     pub accelerator: Accelerator,
 

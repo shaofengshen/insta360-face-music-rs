@@ -72,6 +72,8 @@ fn main() {
                 model_path: cli.model.clone(),
                 input_size: cli.imgsz as usize,
                 confidence: cli.conf,
+                steady_analysis_fps: cli.detection_fps,
+                transition_analysis_fps: cli.detection_transition_fps,
                 use_coreml: cli.accelerator != insta360_preview::config::Accelerator::Cpu,
                 cpu_only: cli.cpu_only,
             },

@@ -121,6 +121,8 @@ RUST_LOG=insta360_preview=info ./target/release/insta360-preview
 - 帧率在所选格式公布的范围两端直接使用 AVFoundation 的原生 `CMTime`，范围内部才按纳秒精度换算帧间隔。这样既保留 X5 等设备的精确时基，也避免把近似帧时长写回设备时触发异常。
 - 如果请求的尺寸不是摄像头原生尺寸，AVFoundation 可能等比缩放；如果请求帧率超出当前格式范围，程序会钳制到最近的支持值。界面底部始终显示实际收到的帧尺寸和实测帧率。
 - METAL 叠框的 Rust 顶点结构与 MSL 结构保持相同内存布局（`OverlayVertex` 为 32 字节，`color` 位于偏移 16），避免多条顶点被按错误步长读取。
+- YOLO 不跟随摄像头逐帧推理：稳定有人或无人时默认最多每秒分析 2 次；首次发现人或有人/无人状态翻转后，短时提高到每秒 5 次并持续 2 秒，再回落到稳定频率。任务总是取最新帧，不会因推理较慢而积压旧帧。
+- 人脸识别按需运行：只有音乐控制正在等待身份确认时才启用；已授权播放、暂停宽限期或等待接管期间，SCRFD 与 ArcFace 都会待机。授权超时并重新进入等待状态后才恢复识别。独立运行识别而不控制音乐时保持常开。
 
 ## 常用参数
 
@@ -132,6 +134,8 @@ RUST_LOG=insta360_preview=info ./target/release/insta360-preview
 | `--model PATH` | 见上 | YOLO 的 `.onnx`，或可解析到同名 `.onnx` 的 `.pt` 路径 |
 | `--imgsz N` | `640` | YOLO 输入方形尺寸 |
 | `--conf P` | `0.25` | YOLO 置信度门槛，只统计通过的 `person` 框 |
+| `--detection-fps F` | `2` | 有人/无人状态稳定时 YOLO 每秒最多分析次数 |
+| `--detection-transition-fps F` | `5` | 首次发现人或状态翻转后短时提高的 YOLO 每秒最多分析次数 |
 | `--accelerator auto\|mps\|cpu` | `auto` | `auto` 与保留的 `mps` 别名启用 Core ML（设备不支持时回退 CPU）；`cpu` 强制 CPU |
 | `--cpu-only` | 关闭 | 强制 YOLO 只使用 CPU Execution Provider |
 | `--reference PATH` | `references/shaofeng.jpg` | 目标人物单人参考照片 |
@@ -195,13 +199,15 @@ RUST_LOG=insta360_preview=info ./target/release/insta360-preview
 cargo test --lib
 ```
 
-其中 18 项常规测试覆盖：
+其中 24 项常规测试覆盖：
 
 - YOLO26 端到端 `[1,300,6]` 行格式、经典通道优先输出与 NMS。
 - SCRFD 阈值/letterbox 映射、5 点仿射对齐、特征归一化与余弦相似度。
 - Metal 顶点结构布局（Rust 与 MSL 的 32 字节步长/字段偏移）和矩形框顶点范围。
 - 摄像头帧率选择：保留设备公布的端点时基、范围外钳制，以及范围内帧间隔换算。
+- YOLO 推理节拍：稳定频率、状态翻转后的短时提速窗口，以及窗口结束后回落稳定频率。
 - 音乐授权状态机：未匹配不播放、非 `person` 不计有人、无人暂停、宽限期内任何人续播原曲、超时后必须重新识别人脸、排除暂停曲目并换歌、AppleScript 字符串转义。
+- 人脸识别按需开关：首次授权后关闭推理，授权失效时重新开启，再次授权后关闭。
 
 真实模型人脸烟测默认被忽略，需要本机 `buffalo_l` 和参考照片：
 
@@ -218,8 +224,8 @@ cargo test --lib buffalo_reference_smoke -- --ignored --nocapture
 - `src/camera.rs`：AVFoundation 采集、格式协商、帧率钳制、最新帧共享与重连。
 - `src/renderer.rs`：NV12/BGRA → Metal 纹理映射、视频显示、YOLO/人脸矩形叠框。
 - `src/ui.rs`：原生 AppKit 窗口、底部状态、文字标签、快捷键和全屏。
-- `src/yolo.rs`：ONNX Runtime 会话、YOLO 预处理与输出解码、后台检测服务。
-- `src/face.rs`：SCRFD 检测、5 点对齐、ArcFace 512 维特征、目标比对与后台识别服务。
+- `src/yolo.rs`：ONNX Runtime 会话、YOLO 预处理与输出解码、按稳定/切换状态调速的后台检测服务。
+- `src/face.rs`：SCRFD 检测、5 点对齐、ArcFace 512 维特征、目标比对与可待机的后台识别服务。
 - `src/vision.rs`：CVPixelBuffer 的 Y 平面/UV 读取、letterbox、warpAffine 与输入张量构造。
 - `src/music.rs`：授权状态机、presence 防抖/宽限期、进程内 AppleScript 音乐后端与单元测试。
 - `src/shared.rs` / `src/types.rs`：线程间共享槽位、状态、检测框与事件通知。

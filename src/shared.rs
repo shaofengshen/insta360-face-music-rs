@@ -1,4 +1,7 @@
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{
+    Arc, Condvar, Mutex, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use crate::types::{
@@ -124,9 +127,38 @@ impl DetectionSlot {
 pub struct RecognitionSlot {
     pub batch: Arc<Latest<RecognitionBatch>>,
     pub status: RwLock<RecognitionStatus>,
+    enabled: AtomicBool,
+    enabled_notify: Arc<Notify>,
 }
 
 impl RecognitionSlot {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            batch: Latest::new(),
+            status: RwLock::new(RecognitionStatus::default()),
+            // Standalone recognition (without music control) stays active. The
+            // music state machine explicitly disables it once identity is no
+            // longer needed for authorization.
+            enabled: AtomicBool::new(true),
+            enabled_notify: Notify::new(),
+        })
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let previous = self.enabled.swap(enabled, Ordering::AcqRel);
+        if previous != enabled {
+            self.enabled_notify.notify();
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    pub fn enabled_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.enabled_notify)
+    }
+
     pub fn status(&self) -> RecognitionStatus {
         self.status
             .read()

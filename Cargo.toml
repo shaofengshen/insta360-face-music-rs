@@ -1,6 +1,6 @@
 [package]
 name = "insta360-preview"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Native macOS face-authorized Apple Music control with YOLO presence detection"
 license = "MIT"

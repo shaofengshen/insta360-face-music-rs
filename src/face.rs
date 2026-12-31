@@ -16,7 +16,7 @@ use ort::{ep, session::Session, value::Tensor};
 
 use crate::{
     config::{FaceProvider, expand_home},
-    shared::{CaptureSlot, Latest, Notify, RecognitionSlot},
+    shared::{CaptureSlot, Notify, RecognitionSlot},
     types::{FaceObservation, RecognitionBatch, RecognitionStatus, ServiceState, VideoFrame},
     vision::{Letterbox, letterbox_nchw, letterbox_nchw_rgb8, warp_affine_rgb, warp_affine_rgb8},
     yolo::build_session,
@@ -501,6 +501,7 @@ pub fn cosine_similarity(first: &[f32], second: &[f32]) -> Result<f32> {
 pub struct RecognitionService {
     stop: Arc<AtomicBool>,
     notify: Arc<Notify>,
+    enabled_notify: Arc<Notify>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -511,14 +512,15 @@ pub struct RecognitionRuntime {
 impl RecognitionRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            slot: Arc::new(RecognitionSlot {
-                batch: Latest::new(),
-                status: std::sync::RwLock::new(RecognitionStatus {
+            slot: {
+                let slot = RecognitionSlot::new();
+                *slot.status.write().unwrap_or_else(|e| e.into_inner()) = RecognitionStatus {
                     state: ServiceState::Loading,
                     title: "正在加载人脸识别模型".into(),
                     ..Default::default()
-                }),
-            }),
+                };
+                slot
+            },
         })
     }
 }
@@ -531,6 +533,7 @@ impl RecognitionService {
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let notify = capture.notify.clone();
+        let enabled_notify = runtime.slot.enabled_notify();
         let stop_thread = stop.clone();
         let handle = thread::Builder::new()
             .name("face-recognition".into())
@@ -539,6 +542,7 @@ impl RecognitionService {
         Self {
             stop,
             notify,
+            enabled_notify,
             handle,
         }
     }
@@ -546,6 +550,7 @@ impl RecognitionService {
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.notify.notify();
+        self.enabled_notify.notify();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -598,7 +603,45 @@ fn run_recognition(
     let interval = Duration::from_secs_f64(1.0 / config.max_analysis_fps.max(0.1));
     let mut latencies = Vec::with_capacity(16);
     let mut warmup = true;
+    let mut recognition_active = true;
     while !stop.load(Ordering::Acquire) {
+        if !runtime.slot.is_enabled() {
+            if recognition_active {
+                runtime.slot.set_status(RecognitionStatus {
+                    state: ServiceState::Waiting,
+                    title: "人脸识别按需待机".into(),
+                    provider: provider.into(),
+                    detail: "等待下一次身份确认".into(),
+                    ..Default::default()
+                });
+                recognition_active = false;
+            }
+            // Do not wake up with camera frames while recognition is not
+            // needed. The control notification supplies both enable and stop
+            // wakeups; the timeout is only a defensive fallback.
+            loop {
+                let observed = runtime.slot.enabled_notify().current();
+                if runtime.slot.is_enabled() || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                runtime
+                    .slot
+                    .enabled_notify()
+                    .wait_after(observed, Duration::from_secs(1));
+            }
+            continue;
+        }
+        if !recognition_active {
+            recognition_active = true;
+            next_analysis = Instant::now();
+            runtime.slot.set_status(RecognitionStatus {
+                state: ServiceState::Running,
+                title: format!("正在等待 {}", config.target_name),
+                provider: provider.into(),
+                detail: format!("已登记 {} 的参考照片", config.target_name),
+                ..Default::default()
+            });
+        }
         let observed = capture.notify.current();
         let Some(frame) = capture.frame.get() else {
             capture

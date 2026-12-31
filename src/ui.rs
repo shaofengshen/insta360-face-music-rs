@@ -256,13 +256,27 @@ impl PreviewUi {
                 };
                 let size = format!("{}×{}", capture.width, capture.height);
                 if let Some(recognition) = recognition.as_ref() {
-                    if recognition.state == ServiceState::Running {
-                        dot_color = if recognition.target_present {
+                    let recognition_idle = recognition.state == ServiceState::Waiting
+                        && music
+                            .as_ref()
+                            .is_some_and(|music| music.state != MusicState::Idle);
+                    if recognition.state == ServiceState::Running || recognition_idle {
+                        dot_color = if recognition_idle {
+                            match music.as_ref().map(|music| music.state) {
+                                Some(MusicState::Playing) => [0.216, 0.843, 0.514, 1.0],
+                                Some(MusicState::Paused | MusicState::Error) => {
+                                    [0.949, 0.678, 0.294, 1.0]
+                                }
+                                _ => [0.35, 0.66, 1.0, 1.0],
+                            }
+                        } else if recognition.target_present {
                             [0.216, 0.843, 0.514, 1.0]
                         } else {
                             [0.35, 0.66, 1.0, 1.0]
                         };
-                        title = if recognition.target_present {
+                        title = if recognition_idle {
+                            format!("按需身份确认 · {size}")
+                        } else if recognition.target_present {
                             format!("{} 已识别 · {size}", self.target_name)
                         } else {
                             format!("正在识别 {} · {size}", self.target_name)
@@ -297,18 +311,22 @@ impl PreviewUi {
                         {
                             title.push_str(" · YOLO 不可用");
                         }
-                        let inference = if recognition.measured_fps > 0.0 {
-                            format!("{:.0} ms", recognition.inference_ms)
+                        metrics = if recognition_idle {
+                            format!("预览 {preview_fps}  ·  人脸识别按需待机")
                         } else {
-                            format!("预热 {:.0} ms", recognition.inference_ms)
+                            let inference = if recognition.measured_fps > 0.0 {
+                                format!("{:.0} ms", recognition.inference_ms)
+                            } else {
+                                format!("预热 {:.0} ms", recognition.inference_ms)
+                            };
+                            let similarity = recognition
+                                .best_similarity
+                                .map_or_else(|| "--".into(), |value| format!("{value:.2}"));
+                            format!(
+                                "预览 {preview_fps}  ·  人脸 {} {inference}  ·  {} 张脸  ·  最高相似度 {similarity}",
+                                recognition.provider, recognition.face_count
+                            )
                         };
-                        let similarity = recognition
-                            .best_similarity
-                            .map_or_else(|| "--".into(), |value| format!("{value:.2}"));
-                        metrics = format!(
-                            "预览 {preview_fps}  ·  人脸 {} {inference}  ·  {} 张脸  ·  最高相似度 {similarity}",
-                            recognition.provider, recognition.face_count
-                        );
                         if let Some(detection) = detection
                             .as_ref()
                             .filter(|s| s.state == ServiceState::Running)
