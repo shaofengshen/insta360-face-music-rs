@@ -70,6 +70,7 @@ pub trait MusicBackend: Send + Sync {
         excluded_persistent_id: &str,
     ) -> Result<MusicTrack>;
     fn playback_state(&self) -> Result<MusicPlayback>;
+    fn playlist_contains_track(&self, playlist_name: &str, persistent_id: &str) -> Result<bool>;
     fn pause_if_playing(&self, persistent_id: &str) -> Result<bool>;
     fn resume_if_paused(&self, persistent_id: &str) -> Result<bool>;
 }
@@ -269,6 +270,28 @@ end timeout
 "#
         )
     }
+
+    fn playlist_membership_source(&self, playlist: &str, persistent_id: &str) -> String {
+        let timeout = self.timeout_secs;
+        let playlist = apple_string_literal(playlist);
+        let id = apple_string_literal(persistent_id);
+        format!(
+            r#"
+with timeout of {timeout} seconds
+    set wantedPlaylist to "{playlist}"
+    set wantedID to "{id}"
+    tell application "Music"
+        try
+            if (count of (tracks of user playlist wantedPlaylist whose persistent ID is wantedID)) > 0 then
+                return "yes"
+            end if
+        end try
+        return "no"
+    end tell
+end timeout
+"#
+        )
+    }
 }
 
 fn apple_string_literal(value: &str) -> String {
@@ -351,6 +374,11 @@ impl MusicBackend for AppleMusicClient {
             persistent_id: fields.get(1).map_or("", |v| v.trim()).into(),
             name: fields.get(2).map_or("", |v| v.trim()).into(),
         })
+    }
+
+    fn playlist_contains_track(&self, playlist_name: &str, persistent_id: &str) -> Result<bool> {
+        let source = self.playlist_membership_source(playlist_name, persistent_id);
+        Ok(self.execute_source(&source)?.trim() == "yes")
     }
 
     fn pause_if_playing(&self, persistent_id: &str) -> Result<bool> {
@@ -510,6 +538,31 @@ fn presence_evidence(
     )
 }
 
+/// A playlist track that is already playing can be controlled without calling
+/// `play`, which would restart it from the beginning. Restricting this to the
+/// configured playlist keeps unrelated Apple Music playback outside our control.
+fn currently_playing_playlist_track(
+    backend: &Arc<dyn MusicBackend>,
+    playlist: &str,
+) -> Option<MusicTrack> {
+    let playback = backend.playback_state().ok()?;
+    if playback.player_state != "playing" || playback.persistent_id.is_empty() {
+        return None;
+    }
+    match backend.playlist_contains_track(playlist, &playback.persistent_id) {
+        Ok(true) => Some(MusicTrack {
+            persistent_id: playback.persistent_id,
+            name: playback.name,
+            artist: String::new(),
+        }),
+        Ok(false) => None,
+        Err(error) => {
+            tracing::debug!(%error, "unable to check whether the current track belongs to the playlist");
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_music(
     recognizer: Arc<dyn RecognitionSource>,
@@ -535,6 +588,7 @@ fn run_music(
     let mut retry_after = Instant::now();
     let mut retry_delay = Duration::from_millis(500);
     let mut next_poll = Instant::now();
+    let mut next_reclaim_check = Instant::now();
     let mut current_status = waiting_status(&config, &target_name, false);
     slot.set_status(current_status.clone());
 
@@ -674,9 +728,42 @@ fn run_music(
             }
         }
 
+        // `Finished` means Apple Music stopped or the track was handed back to
+        // the user. Apple Music can still be playing afterwards (for example,
+        // the user pressed play again). Reclaim a playing track from our
+        // playlist so a later departure is still able to pause it.
+        if phase == Phase::Finished && now >= next_reclaim_check {
+            next_reclaim_check = now + config.playback_check_interval;
+            if let Some(track) = currently_playing_playlist_track(&backend, &config.playlist) {
+                tracing::info!(track = %track.name, "reclaimed Apple Music playback from the configured playlist");
+                owned_track = Some(track.clone());
+                paused_by_service = false;
+                absence_started_at = None;
+                paused_at = None;
+                playback_mismatches = 0;
+                next_poll = now + config.playback_check_interval;
+                phase = Phase::Playing;
+                current_status = MusicStatus {
+                    state: MusicState::Playing,
+                    track: track.name,
+                    detail: String::new(),
+                };
+                slot.set_status(current_status.clone());
+            }
+        }
+
         if phase == Phase::Starting && person_present && now >= retry_after {
-            match backend.play_random_track(&config.playlist, &excluded_track_id) {
+            let existing_track = currently_playing_playlist_track(&backend, &config.playlist);
+            let adopted_existing = existing_track.is_some();
+            let playback_result = match existing_track {
+                Some(track) => Ok(track),
+                None => backend.play_random_track(&config.playlist, &excluded_track_id),
+            };
+            match playback_result {
                 Ok(track) => {
+                    if adopted_existing {
+                        tracing::info!(track = %track.name, "adopted already-playing Apple Music track after authorization");
+                    }
                     owned_track = Some(track.clone());
                     excluded_track_id.clear();
                     paused_by_service = false;
@@ -1097,6 +1184,7 @@ mod tests {
         paused: Vec<String>,
         resumed: Vec<String>,
         excluded: Vec<String>,
+        playlist_ids: Vec<String>,
         player_state: String,
         id: String,
         name: String,
@@ -1107,6 +1195,7 @@ mod tests {
             Arc::new(Self {
                 state: Mutex::new(FakeState {
                     tracks: vec!["第一首".into(), "第二首".into(), "第三首".into()],
+                    playlist_ids: vec!["track-1".into(), "track-2".into(), "track-3".into()],
                     ..Default::default()
                 }),
             })
@@ -1137,6 +1226,15 @@ mod tests {
                 persistent_id: state.id.clone(),
                 name: state.name.clone(),
             })
+        }
+        fn playlist_contains_track(&self, _playlist: &str, id: &str) -> Result<bool> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .playlist_ids
+                .iter()
+                .any(|item| item == id))
         }
         fn pause_if_playing(&self, id: &str) -> Result<bool> {
             let mut state = self.state.lock().unwrap();
@@ -1266,6 +1364,101 @@ mod tests {
             Duration::from_secs(2)
         ));
         assert_eq!(slot.status().state, MusicState::Paused);
+        service.stop();
+    }
+
+    #[test]
+    fn authorization_adopts_already_playing_playlist_track_then_pauses_on_departure() {
+        let recognizer = MutableRecognizer::new();
+        let detector = MutableDetector::new();
+        detector.set_person(true);
+        let backend = FakeBackend::with_tracks();
+        {
+            let mut state = backend.state.lock().unwrap();
+            state.player_state = "playing".into();
+            state.id = "track-2".into();
+            state.name = "第二首".into();
+        }
+        let slot = MusicSlot::new();
+        let mut service = MusicService::start(
+            recognizer.clone(),
+            detector.clone(),
+            backend.clone(),
+            MusicConfig {
+                confirm_hits: 2,
+                absence_grace: Duration::from_millis(80),
+                session_grace: Duration::from_millis(300),
+                playback_check_interval: Duration::from_millis(30),
+                ..Default::default()
+            },
+            "shaofeng".into(),
+            slot.clone(),
+        );
+        recognizer.set(true);
+        thread::sleep(Duration::from_millis(30));
+        recognizer.set(true);
+        assert!(wait_until(
+            || slot.status().state == MusicState::Playing,
+            Duration::from_secs(2)
+        ));
+        assert_eq!(slot.status().track, "第二首");
+        assert!(backend.state.lock().unwrap().played.is_empty());
+
+        detector.set_person(false);
+        assert!(wait_until(
+            || slot.status().state == MusicState::Paused,
+            Duration::from_secs(2)
+        ));
+        assert_eq!(backend.state.lock().unwrap().paused, vec!["track-2"]);
+        service.stop();
+    }
+
+    #[test]
+    fn finished_session_reclaims_playlist_track_that_starts_playing_again() {
+        let (_recognizer, detector, backend, mut service, slot) = start_playing();
+        backend.state.lock().unwrap().player_state = "paused".into();
+        assert!(wait_until(
+            || slot.status().state == MusicState::Finished,
+            Duration::from_secs(2)
+        ));
+
+        {
+            let mut state = backend.state.lock().unwrap();
+            state.player_state = "playing".into();
+        }
+        assert!(wait_until(
+            || slot.status().state == MusicState::Playing,
+            Duration::from_secs(2)
+        ));
+        assert_eq!(backend.state.lock().unwrap().played.len(), 1);
+
+        detector.set_person(false);
+        assert!(wait_until(
+            || slot.status().state == MusicState::Paused,
+            Duration::from_secs(2)
+        ));
+        assert_eq!(backend.state.lock().unwrap().paused, vec!["track-1"]);
+        service.stop();
+    }
+
+    #[test]
+    fn playback_outside_configured_playlist_is_not_reclaimed() {
+        let (_recognizer, _detector, backend, mut service, slot) = start_playing();
+        backend.state.lock().unwrap().player_state = "paused".into();
+        assert!(wait_until(
+            || slot.status().state == MusicState::Finished,
+            Duration::from_secs(2)
+        ));
+
+        {
+            let mut state = backend.state.lock().unwrap();
+            state.player_state = "playing".into();
+            state.id = "unrelated-track".into();
+            state.name = "其他音乐".into();
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(slot.status().state, MusicState::Finished);
+        assert!(backend.state.lock().unwrap().paused.is_empty());
         service.stop();
     }
 

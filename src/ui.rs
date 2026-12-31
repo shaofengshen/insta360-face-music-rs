@@ -285,7 +285,10 @@ impl PreviewUi {
                                 MusicState::Starting => {
                                     title.push_str(" · 人脸已授权，正在选择音乐")
                                 }
-                                MusicState::Idle | MusicState::Finished => {}
+                                MusicState::Idle => {}
+                                MusicState::Finished => {
+                                    title.push_str(" · 音乐已由用户控制，等待重新接管或本轮结束")
+                                }
                             }
                         }
                         if detection
